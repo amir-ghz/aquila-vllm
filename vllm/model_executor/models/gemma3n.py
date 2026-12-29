@@ -19,12 +19,19 @@ from collections.abc import Iterable
 from dataclasses import replace
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers.models.gemma3n.configuration_gemma3n import Gemma3nTextConfig
 
+import vllm.envs as envs
+from vllm import _custom_ops as ops
+from vllm import ir
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.activation import (
     _ACTIVATION_REGISTRY,
@@ -39,12 +46,15 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.utils import KVSharingFastPrefillMetadata
 
 from .interfaces import SupportsQuant
@@ -224,6 +234,56 @@ class Gemma3nLaurelBlock(nn.Module):
         return x + normed_laurel_x
 
 
+_SPARSE_MLP_MAX_TOKENS = 2
+_SPARSE_MLP_MAX_INTERMEDIATE = 32768
+
+
+def _gemma3n_sparse_mlp(
+    x: torch.Tensor,
+    gate_up_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+    std_multiplier: float,
+) -> torch.Tensor:
+    i_part = down_weight.shape[1]
+    if (
+        x.is_cuda
+        and x.ndim == 2
+        and 1 <= x.shape[0] <= _SPARSE_MLP_MAX_TOKENS
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and not envs.VLLM_BATCH_INVARIANT
+        and x.shape[1] % 8 == 0
+        and i_part % 8 == 0
+        and i_part <= _SPARSE_MLP_MAX_INTERMEDIATE
+        and gate_up_weight.is_contiguous()
+        and down_weight.t().is_contiguous()
+        and hasattr(torch.ops._moe_C, "gated_sparse_mlp")
+    ):
+        x_contig = x.contiguous()
+        gate = F.linear(x_contig, gate_up_weight[:i_part])
+        return ops.gated_sparse_mlp(
+            x_contig, gate, gate_up_weight[i_part:], down_weight.t(), std_multiplier
+        )
+    gate_up = F.linear(x, gate_up_weight)
+    act = ir.ops.gelu_and_mul_sparse(gate_up, std_multiplier, "tanh")
+    return F.linear(act, down_weight)
+
+
+def _gemma3n_sparse_mlp_fake(
+    x: torch.Tensor,
+    gate_up_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+    std_multiplier: float,
+) -> torch.Tensor:
+    return torch.empty_like(x)
+
+
+direct_register_custom_op(
+    op_name="gemma3n_sparse_mlp",
+    op_func=_gemma3n_sparse_mlp,
+    fake_impl=_gemma3n_sparse_mlp_fake,
+)
+
+
 class Gemma3nMLP(nn.Module):
     def __init__(
         self,
@@ -263,8 +323,36 @@ class Gemma3nMLP(nn.Module):
             if activation_sparsity > 0.0
             else GeluAndMul(approximate="tanh")
         )
+        self._use_sparse_mlp = (
+            activation_sparsity > 0.0
+            and current_platform.is_cuda()
+            and isinstance(self.gate_up_proj.quant_method, UnquantizedLinearMethod)
+            and isinstance(self.down_proj.quant_method, UnquantizedLinearMethod)
+            and hidden_size % 8 == 0
+            and self.down_proj.input_size_per_partition % 8 == 0
+            and self.down_proj.input_size_per_partition <= _SPARSE_MLP_MAX_INTERMEDIATE
+            and hasattr(torch.ops._moe_C, "gated_sparse_mlp")
+        )
+        if self._use_sparse_mlp:
+            w = self.down_proj.weight.data
+            # Store channel-major [I_part, H] transposed as [H, I_part] so the
+            # sparse down-projection reads live channels contiguously with zero
+            # extra memory while cuBLAS still reads the transposed view at full speed.
+            self.down_proj.weight.data = torch.empty(
+                (w.shape[1], w.shape[0]), dtype=w.dtype, device=w.device
+            ).t()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._use_sparse_mlp:
+            out = torch.ops.vllm.gemma3n_sparse_mlp(
+                x,
+                self.gate_up_proj.weight,
+                self.down_proj.weight,
+                self.act_fn.std_multiplier,
+            )
+            if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
+                out = tensor_model_parallel_all_reduce(out)
+            return out
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)

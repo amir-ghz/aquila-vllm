@@ -61,6 +61,18 @@ void fused_globalize_align_block_size(
     torch::stable::Tensor sorted_ids, torch::stable::Tensor expert_ids,
     torch::stable::Tensor num_tokens_post_pad,
     std::optional<torch::stable::Tensor> scatter_idx);
+
+void gated_sparse_mlp(const torch::stable::Tensor& x,
+                      const torch::stable::Tensor& gate,
+                      const torch::stable::Tensor& w_up,
+                      const torch::stable::Tensor& w_down_t,
+                      torch::stable::Tensor& out,
+                      torch::stable::Tensor& workspace, double std_multiplier);
+
+void dense_sparse_down(const torch::stable::Tensor& x,
+                       const torch::stable::Tensor& w_down_t,
+                       torch::stable::Tensor& out,
+                       torch::stable::Tensor& workspace, bool apply_relu2);
 #endif
 
 void batched_moe_align_block_size(

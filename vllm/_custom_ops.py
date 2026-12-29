@@ -2165,6 +2165,54 @@ def swmmac_gemm(
 
 
 # moe
+def gated_sparse_mlp(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down_t: torch.Tensor,
+    std_multiplier: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if out is None:
+        out = torch.empty_like(x)
+    t_tok, h = x.shape
+    i = w_up.shape[0]
+    if t_tok == 0:
+        return out
+    use_fused = t_tok <= 4 and h <= 2048
+    max_t = 4 if use_fused else 8
+
+    def _align16(n: int) -> int:
+        return (n + 15) & ~15
+
+    ws_bytes = _align16(i * 2) + _align16(i * max_t * 4) + _align16(4)
+    if not use_fused:
+        ws_bytes += _align16(i * max_t * 4)
+    ws_bytes += _align16(t_tok * h * 4)
+    workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=x.device)
+    torch.ops._moe_C.gated_sparse_mlp(
+        x, gate, w_up, w_down_t, out, workspace, std_multiplier
+    )
+    return out
+
+
+def dense_sparse_down(
+    x: torch.Tensor,
+    w_down_t: torch.Tensor,
+    apply_relu2: bool = False,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    t_tok = x.shape[0]
+    h = w_down_t.shape[1]
+    if out is None:
+        out = torch.empty((t_tok, h), dtype=x.dtype, device=x.device)
+    if t_tok == 0:
+        return out
+    workspace = torch.empty(max(1, t_tok * h * 4), dtype=torch.uint8, device=x.device)
+    torch.ops._moe_C.dense_sparse_down(x, w_down_t, out, workspace, apply_relu2)
+    return out
+
+
 def moe_sum(
     input: torch.Tensor,
     output: torch.Tensor,

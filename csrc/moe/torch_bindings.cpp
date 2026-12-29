@@ -59,6 +59,15 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       "                     Tensor! sorted_ids, Tensor! expert_ids,"
       "                     Tensor! num_tokens_post_pad,"
       "                     Tensor(a!)? scatter_idx=None) -> ()");
+
+  m.def(
+      "gated_sparse_mlp(Tensor x, Tensor gate, Tensor w_up, Tensor w_down_t,"
+      "                 Tensor! out, Tensor! workspace,"
+      "                 float std_multiplier) -> ()");
+
+  m.def(
+      "dense_sparse_down(Tensor x, Tensor w_down_t, Tensor! out,"
+      "                  Tensor! workspace, bool apply_relu2=False) -> ()");
 #endif
 
   // Aligning the number of tokens to be processed by each expert such
@@ -176,6 +185,8 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
 #ifdef USE_CUDA
   m.impl("fused_globalize_align_block_size",
          TORCH_BOX(&fused_globalize_align_block_size));
+  m.impl("gated_sparse_mlp", TORCH_BOX(&gated_sparse_mlp));
+  m.impl("dense_sparse_down", TORCH_BOX(&dense_sparse_down));
 #endif
   m.impl("batched_moe_align_block_size",
          TORCH_BOX(&batched_moe_align_block_size));
