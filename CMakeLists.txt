@@ -1215,7 +1215,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
     "csrc/moe/moe_sparse_down.cu"
     "csrc/moe/moe_pull_rows.cu"
     "csrc/moe/grouped_topk_kernels.cu"
-    "csrc/moe/fused_globalize_align_block_size.cu")
+    "csrc/moe/fused_globalize_align_block_size.cu"
+    "csrc/moe/sparse_mlp.cu")
 endif()
 
 if(VLLM_GPU_LANG STREQUAL "CUDA")

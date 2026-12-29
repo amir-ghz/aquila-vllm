@@ -693,6 +693,7 @@ def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
     if (
         not envs.VLLM_BATCH_INVARIANT
         and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
         and getattr(layer, "bias", None) is None
         and get_skinny_gemm_plan(*weight.shape) is not None
     ):
