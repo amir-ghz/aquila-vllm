@@ -11,6 +11,7 @@ import torch
 import vllm._custom_ops as ops
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -26,6 +27,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
     LoRAExpertsMixin,
 )
+from vllm.model_executor.layers.fused_moe.host_rows import HostRows
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     batched_moe_align_block_size,
     moe_align_block_size,
@@ -102,6 +104,7 @@ def _fused_marlin_moe(
     mul_topk_weights_in_gemm2: bool = True,
     w2_sparse_down: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]
     | None = None,
+    w2_host_rows: HostRows | None = None,
 ) -> torch.Tensor:
     assert hidden_states.ndim == 2
     M, K = hidden_states.size()
@@ -187,6 +190,17 @@ def _fused_marlin_moe(
     if w2_sparse_down is not None:
         assert topk_ids is not None
         w2t, group_scale, out_scale = w2_sparse_down
+        if w2_host_rows is not None:
+            w2_host_rows.apply_down(
+                output.view(-1, K),
+                intermediate_cache2,
+                w2t,
+                topk_ids.view(-1),
+                topk_weights.view(-1) if mul_gemm2 else None,
+                group_scale,
+                out_scale,
+            )
+            return output
         ops.moe_sparse_down(
             output.view(-1, K),
             intermediate_cache2,
@@ -255,6 +269,7 @@ def fused_marlin_moe(
     mul_topk_weights_in_gemm2: bool = True,
     w2_sparse_down: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]
     | None = None,
+    w2_host_rows: HostRows | None = None,
 ) -> torch.Tensor:
     """This function computes a Mixture of Experts (MoE) layer using two sets of
     weights, w1 and w2, and top-k gating mechanism.
@@ -298,6 +313,8 @@ def fused_marlin_moe(
         mul_topk_weights_in_gemm2 (bool): Apply top-k weights in GEMM2.
         w2_sparse_down (tuple|None): Optional `(w2t, group_scale, out_scale)`
             channel-major copy of `w2` for `ops.moe_sparse_down`.
+        w2_host_rows (HostRows|None): Optional GPU row-cache state for
+            UVA-offloaded `w2_sparse_down`.
 
     Returns:
         torch.Tensor: The output tensor after applying the MoE layer.
@@ -368,9 +385,10 @@ def fused_marlin_moe(
             or expert_map is not None
             or bias2 is not None
             or topk_ids.dtype != torch.int32
-            or M * topk > max_rpe * global_num_experts
+            or (w2_host_rows is None and M * topk > max_rpe * global_num_experts)
         ):
             w2_sparse_down = None
+            w2_host_rows = None
     moe_output = _fused_marlin_moe(
         hidden_states=hidden_states,
         w1=w1,
@@ -402,6 +420,7 @@ def fused_marlin_moe(
         output=None,
         mul_topk_weights_in_gemm2=mul_topk_weights_in_gemm2,
         w2_sparse_down=w2_sparse_down,
+        w2_host_rows=w2_host_rows,
     ).view(-1, topk, K)
 
     if output is None:
@@ -736,8 +755,9 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
 class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
     """Marlin-based fused MoE expert implementation."""
 
-    # Channel-major w2 copy kept with `KernelConfig.moe_sparse_down_copy`.
+    # Channel-major w2 copy kept with `moe_sparse_down_copy` or UVA offload.
     w2_sparse_down: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor] | None = None
+    host_rows: HostRows | None = None
 
     @staticmethod
     def prepare_fp8_weights(
@@ -759,17 +779,32 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 layer, w13, w2, w13_scale, w2_scale
             )
         packed = prepare_fp8_moe_layer_for_marlin(layer, w13, w2, w13_scale, w2_scale)
-        if wants_sparse_down_copy(layer):
+        if wants_sparse_down_copy(layer, w2):
             padded_i = marlin_moe_intermediate_size(packed[0], packed[1])
             keep_fp8_copy(layer, w2, w2_scale, padded_i)
         return packed
 
+    def _sync_sparse_down(self, layer: torch.nn.Module) -> None:
+        self.w2_sparse_down = sparse_down_copy(layer)
+        if self.w2_sparse_down is not None and getattr(
+            self.w2_sparse_down[0], "_vllm_is_uva_offloaded", False
+        ):
+            if self.host_rows is not None:
+                self.host_rows.reset()
+            else:
+                uva_cfg = get_current_vllm_config().offload_config.uva
+                self.host_rows = HostRows(
+                    self.w2_sparse_down[0], uva_cfg.cpu_offload_row_cache
+                )
+        else:
+            self.host_rows = None
+
     def keep_constants(self, layer: torch.nn.Module, prefix: str = "_experts_") -> None:
         super().keep_constants(layer, prefix=prefix)
-        self.w2_sparse_down = sparse_down_copy(layer)
+        self._sync_sparse_down(layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        self.w2_sparse_down = sparse_down_copy(layer)
+        self._sync_sparse_down(layer)
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
@@ -881,6 +916,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 intermediate_cache2=workspace13,
                 mul_topk_weights_in_gemm2=not hooked,
                 w2_sparse_down=self.w2_sparse_down,
+                w2_host_rows=self.host_rows,
             )
             return
 

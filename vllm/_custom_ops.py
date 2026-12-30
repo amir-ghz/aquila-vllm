@@ -2261,6 +2261,87 @@ def moe_sparse_down(
     )
 
 
+def moe_offload_down(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    host_w2t: torch.Tensor,
+    expert_ids: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    gpu_cache: torch.Tensor,
+    gpu_miss_buf: torch.Tensor,
+    row_slot: torch.Tensor,
+    slot_row: torch.Tensor,
+    cache_state: torch.Tensor,
+    w2_group_scale: torch.Tensor | None = None,
+    w2_out_scale: torch.Tensor | None = None,
+) -> None:
+    """Zero-copy PCIe pull + sparse down-projection for UVA-offloaded ReLU^2 w2t.
+
+    Pulls only the needed rows that miss `gpu_cache` over PCIe once into either
+    `gpu_cache` or `gpu_miss_buf`, then computes `out` directly without copying
+    cache hits or staging the full weight tensor.
+    """
+    num_routes, inter = x.shape
+    num_experts = host_w2t.size(0)
+    hidden = out.size(1)
+    if num_routes == 0:
+        return
+
+    def _align256(n: int) -> int:
+        return (n + 255) & ~255
+
+    n_rows = num_experts * inter
+    pull_bytes = _align256(n_rows) + 3 * _align256(n_rows * 4) + _align256(16)
+    is_nvfp4 = w2_group_scale is not None
+    is_quant = host_w2t.dtype != x.dtype
+    tc_min_rpe = 2 if is_nvfp4 else 3
+    use_tc = (
+        num_routes > tc_min_rpe * num_experts
+        and num_experts <= 1024
+        and hidden % 128 == 0
+        and current_platform.has_device_capability(80)
+    )
+    if use_tc:
+        bk_pad = 32 if is_quant else 16
+        mt = min(num_routes, num_routes // 16 + num_experts)
+        i_pad = (inter + bk_pad - 1) & ~(bk_pad - 1)
+        comp_bytes = (
+            _align256(num_routes * 4)
+            + 5 * _align256(mt * 4)
+            + _align256(8)
+            + _align256(mt * i_pad * 2)
+            + _align256(mt * i_pad * 16 * 2)
+        )
+        if is_nvfp4:
+            comp_bytes += _align256(mt * i_pad)
+        direct_slices = 0
+    else:
+        blocks = max(1, num_routes * cdiv(hidden, 1024))
+        ctas = 8 * current_platform.num_compute_units(x.device.index)
+        direct_slices = min(16, max(4, cdiv(ctas, blocks)))
+        comp_bytes = direct_slices * num_routes * hidden * 4 if direct_slices > 1 else 0
+
+    workspace = torch.empty(
+        (pull_bytes + comp_bytes,), dtype=torch.uint8, device=x.device
+    )
+    torch.ops._moe_C.moe_offload_down(
+        out,
+        x,
+        host_w2t,
+        w2_group_scale,
+        w2_out_scale,
+        expert_ids,
+        topk_weights,
+        gpu_cache,
+        gpu_miss_buf,
+        row_slot,
+        slot_row,
+        cache_state,
+        workspace,
+        direct_slices,
+    )
+
+
 def moe_align_block_size(
     topk_ids: torch.Tensor,
     num_experts: int,

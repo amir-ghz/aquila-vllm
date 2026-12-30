@@ -1213,6 +1213,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   list(APPEND VLLM_MOE_EXT_SRC
     "csrc/moe/moe_wna16.cu"
     "csrc/moe/moe_sparse_down.cu"
+    "csrc/moe/moe_pull_rows.cu"
     "csrc/moe/grouped_topk_kernels.cu"
     "csrc/moe/fused_globalize_align_block_size.cu")
 endif()

@@ -4,8 +4,10 @@
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
+from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
     apply_moe_activation_supported,
@@ -26,6 +28,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe import (
     invoke_fused_moe_wna16_triton_kernel,
     try_get_optimal_moe_config,
 )
+from vllm.model_executor.layers.fused_moe.host_rows import HostRows
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
@@ -109,6 +112,9 @@ def _silu_mul_quant_sorted_kernel(
 
 class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     """Triton-based fused MoE expert implementation."""
+
+    # Zero-copy row cache + PCIe puller when w2 is channel-major and UVA-offloaded.
+    host_rows: HostRows | None = None
 
     @staticmethod
     def _supports_expert_bias() -> bool:
@@ -317,6 +323,24 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         workspace2 = (M, topk, max(N, K))
         output = (M, K)
         return (workspace1, workspace2, output)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        w2 = layer.w2_weight
+        if (
+            _weights_host_resident(w2)
+            and w2.stride(1) == 1
+            and w2.stride(-1) != 1
+            and layer.expert_map is None
+            and not layer.moe_config.moe_parallel_config.enable_eplb
+            and not envs.VLLM_BATCH_INVARIANT
+            and w2.size(2) <= 32768
+            and w2.size(2) % 8 == 0
+            and (w2.size(1) * w2.element_size()) % 16 == 0
+        ):
+            uva_config = get_current_vllm_config().offload_config.uva
+            self.host_rows = HostRows(
+                w2.transpose(1, 2), uva_config.cpu_offload_row_cache
+            )
 
     def apply(
         self,
@@ -728,6 +752,18 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         mul_routed_weight = not defer and self._apply_router_weight_in_gemm2(
             apply_router_weight_on_input
         )
+        use_host_rows = (
+            self.host_rows is not None
+            and w2.stride(1) == 1
+            and self.quant_config.quant_dtype is None
+            and expert_map is None
+            and self.w2_bias is None
+            and lora_context is None
+            and not use_sorted_a
+            and not envs.VLLM_BATCH_INVARIANT
+            and topk_ids.dtype == torch.int32
+            and (not mul_routed_weight or topk_weights.dtype == torch.float32)
+        )
         # ReLU^2 experts with w2 stored channel-major (stores_w2_channel_major): in
         # batches of at most 16 routes per expert (or 8 when H % 128 != 0 / pre-SM80),
         # read only the w2 columns of nonzero channels.
@@ -739,7 +775,8 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             else 8
         )
         use_sparse_down = (
-            current_platform.is_cuda()
+            not use_host_rows
+            and current_platform.is_cuda()
             and w2.stride(1) == 1
             and w2.transpose(1, 2).is_contiguous()
             and self.quant_config.quant_dtype is None
@@ -758,6 +795,16 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         # the w13 pair: base GEMM on default stream, LoRA delta on aux,
         # join via .add_() into intermediate_cache3.
         def _base_w2_fn():
+            if use_host_rows:
+                assert self.host_rows is not None
+                self.host_rows.apply_down(
+                    intermediate_cache3.view(-1, K),
+                    qintermediate_cache2,
+                    w2.transpose(1, 2),
+                    topk_ids.view(-1),
+                    topk_weights.view(-1) if mul_routed_weight else None,
+                )
+                return
             if use_sparse_down:
                 ops.moe_sparse_down(
                     intermediate_cache3.view(-1, K),

@@ -500,7 +500,7 @@ def convert_to_nvfp4_moe_kernel_format(
             w2_scale_2=w2_scale_2,
             is_act_and_mul=is_act_and_mul,
         )
-        if wants_sparse_down_copy(layer):
+        if wants_sparse_down_copy(layer, loaded_w2[0]):
             padded_i = marlin_moe_intermediate_size(w13, w2)
             keep_nvfp4_copy(layer, *loaded_w2, padded_i)
     elif nvfp4_backend == NvFp4MoeBackend.EMULATION:

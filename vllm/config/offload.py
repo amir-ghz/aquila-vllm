@@ -43,6 +43,13 @@ class UVAOffloadConfig:
     This allows distinguishing parameters like "w2_weight" and "w2_weight_scale".
     """
 
+    cpu_offload_row_cache: float = Field(default=0.2, ge=0, le=1)
+    """Fraction of an offloaded ReLU^2 expert down-projection (`w2_weight`) kept
+    in an on-GPU CLOCK row cache. Only active rows that miss the cache cross
+    PCIe, once per batch, and compute reads directly from the cache or a compact
+    miss buffer without staging full weights. Supported for unquantized BF16/FP16
+    (Triton) and quantized FP8/NVFP4 (Marlin) ReLU^2 MoE layers."""
+
 
 @config
 class PrefetchOffloadConfig:

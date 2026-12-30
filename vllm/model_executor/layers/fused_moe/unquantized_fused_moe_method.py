@@ -229,6 +229,12 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
             # prefetch and the up projection.
             assert self.moe_kernel is not None
             self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+        elif (
+            self.moe_kernel is not None
+            and (host_rows := getattr(self.moe_kernel.fused_experts, "host_rows", None))
+            is not None
+        ):
+            host_rows.reset()
 
     def _init_moe_kernel(self, layer: "RoutedExperts") -> None:
         """Build the MoE kernel from the layer's current (shuffled) weights."""

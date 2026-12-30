@@ -11,7 +11,13 @@ import pytest
 import torch
 
 from tests.kernels.moe.utils import make_dummy_moe_config
-from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    KernelConfig,
+    OffloadConfig,
+    UVAOffloadConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -577,3 +583,147 @@ def test_moe_sparse_down_quant_edge_cases(use_tc: bool, dtype: torch.dtype):
             layer, w_small, torch.ones((2,), dtype=torch.float32, device=DEVICE), 32784
         )
         assert sparse_down_copy(layer) is None
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="moe_offload_down is CUDA")
+@pytest.mark.parametrize("cache_fraction", [0.0, 0.05])
+@torch.inference_mode()
+def test_host_rows_bf16_matches_gpu(cache_fraction: float):
+    """Zero-copy HostRows (BF16) pulls cache misses once over PCIe and matches
+    GPU-resident weights across small, TC, and large prefill batches, including
+    miss_buf overflow fallback and weight-reload cache reset."""
+    n, k, topk, e = 256, 1152, 2, NUM_EXPERTS
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    moe_config = make_dummy_moe_config(activation=MoEActivation.RELU2_NO_MUL)
+
+    def randn(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, generator=g, device=DEVICE).bfloat16()
+
+    w1 = randn(e, n, k)
+    _, w2 = convert_to_unquantized_kernel_format(
+        UnquantizedMoeBackend.TRITON, moe_config, w1, randn(e, k, n)
+    )
+    host = w2.transpose(1, 2).cpu().pin_memory()
+    w2_host = current_platform.get_accelerator_view_from_cpu_tensor(host)
+    layer = torch.nn.Module()
+    layer.moe_config = moe_config
+    layer.expert_map = None
+    layer.w2_weight = torch.nn.Parameter(w2_host.transpose(1, 2), requires_grad=False)
+    layer.w2_weight._vllm_is_uva_offloaded = True
+    offload_config = OffloadConfig(
+        uva=UVAOffloadConfig(cpu_offload_row_cache=cache_fraction)
+    )
+    offloaded = TritonExperts(moe_config, FUSED_MOE_UNQUANTIZED_CONFIG)
+    with set_current_vllm_config(VllmConfig(offload_config=offload_config)):
+        offloaded.process_weights_after_loading(layer)
+    assert offloaded.host_rows is not None
+
+    # EP / EPLB guard: must not allocate HostRows when expert_map or enable_eplb is set.
+    layer_ep = torch.nn.Module()
+    layer_ep.moe_config = moe_config
+    layer_ep.expert_map = torch.arange(e, device=DEVICE, dtype=torch.int32)
+    layer_ep.w2_weight = layer.w2_weight
+    ep_experts = TritonExperts(moe_config, FUSED_MOE_UNQUANTIZED_CONFIG)
+    with set_current_vllm_config(VllmConfig(offload_config=offload_config)):
+        ep_experts.process_weights_after_loading(layer_ep)
+    assert ep_experts.host_rows is None
+
+    def run(experts: TritonExperts, w2_arg: torch.Tensor, x, ids) -> torch.Tensor:
+        m = len(x)
+        ws1, ws2, _ = experts.workspace_shapes(
+            m, n, k, topk, e, e, None, MoEActivation.RELU2_NO_MUL
+        )
+        out = torch.zeros(m, k, dtype=torch.bfloat16, device=DEVICE)
+        experts.apply(
+            output=out,
+            hidden_states=x,
+            w1=w1,
+            w2=w2_arg,
+            topk_weights=torch.full((m, topk), 0.5, device=DEVICE),
+            topk_ids=ids,
+            activation=MoEActivation.RELU2_NO_MUL,
+            global_num_experts=e,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(ws1, dtype=out.dtype, device=DEVICE).flatten(),
+            workspace2=torch.empty(ws2, dtype=out.dtype, device=DEVICE).flatten(),
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+        return out
+
+    on_gpu = TritonExperts(moe_config, FUSED_MOE_UNQUANTIZED_CONFIG)
+    for m in [1, 8, 32, 64, 160] * 3:
+        x = randn(m, k)
+        ids = torch.randint(0, e, (m, topk), generator=g, device=DEVICE).int()
+        if m > 1:
+            ids[-1] = -1
+        out = run(offloaded, layer.w2_weight, x, ids)
+        ref = run(on_gpu, w2, x, ids)
+        torch.testing.assert_close(
+            out[: max(m - 1, 1)], ref[: max(m - 1, 1)], atol=2e-2, rtol=2e-2
+        )
+
+    # Weight reload invalidates cache so updated host weights take effect immediately.
+    host.mul_(-1.0)
+    w2.mul_(-1.0)
+    offloaded.host_rows.reset()
+    x_new = randn(16, k)
+    ids_new = torch.randint(0, e, (16, topk), generator=g, device=DEVICE).int()
+    torch.testing.assert_close(
+        run(offloaded, layer.w2_weight, x_new, ids_new),
+        run(on_gpu, w2, x_new, ids_new),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="moe_offload_down is CUDA")
+@pytest.mark.parametrize("fmt", ["bf16", "fp8", "nvfp4"])
+@pytest.mark.parametrize("miss_cap", [16, 4096])  # 16 forces kHostFallback overflow
+@torch.inference_mode()
+def test_moe_offload_down_quant_and_overflow(fmt: str, miss_cap: int):
+    """Verify zero-copy moe_offload_down across BF16/FP8/NVFP4, direct & TC16,
+    OOB expert IDs (-1 and >=E), and miss_buf overflow UVA fallback."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.fused_moe.host_rows import HostRows
+
+    e, inter, h = 4, 128, 256
+    torch.manual_seed(77)
+    oscale = torch.ones((e, h), dtype=torch.float32, device=DEVICE)
+    gscale = None
+    if fmt == "bf16":
+        w2t_gpu = torch.randint(-2, 3, (e, inter, h), device=DEVICE).bfloat16()
+        oscale = None
+    elif fmt == "fp8":
+        w2t_gpu = (torch.randint(-7, 8, (e, inter, h), device=DEVICE) / 4.0).to(
+            torch.float8_e4m3fn
+        )
+    else:
+        w2t_gpu = torch.randint(
+            0, 256, (e, inter, h // 2), device=DEVICE, dtype=torch.uint8
+        )
+        gscale = (2.0 ** torch.randint(-1, 2, (e, inter // 16, h), device=DEVICE)).to(
+            torch.float8_e4m3fn
+        )
+
+    host_cpu = w2t_gpu.cpu().pin_memory()
+    host_uva = current_platform.get_accelerator_view_from_cpu_tensor(host_cpu)
+    hr = HostRows(host_uva, cache_fraction=0.1, miss_cap=miss_cap)
+
+    for r in (8, 32, 8, 32):  # 8 -> direct, 32 -> TC16; repeat to test cache hits
+        x = torch.relu(
+            torch.randn((r, inter), device=DEVICE, dtype=torch.bfloat16) - 0.8
+        )
+        ids = torch.tensor(
+            [-1 if i % 5 == 0 else (e + i if i % 5 == 1 else i % e) for i in range(r)],
+            dtype=torch.int32,
+            device=DEVICE,
+        )
+        tw = torch.full((r,), 0.5, dtype=torch.float32, device=DEVICE)
+        out_off = torch.full((r, h), 99.0, dtype=torch.bfloat16, device=DEVICE)
+        out_gpu = torch.full((r, h), -99.0, dtype=torch.bfloat16, device=DEVICE)
+        hr.apply_down(out_off, x, host_uva, ids, tw, gscale, oscale)
+        ops.moe_sparse_down(out_gpu, x, w2t_gpu, ids, tw, gscale, oscale)
+        torch.testing.assert_close(out_off, out_gpu, atol=2e-2, rtol=2e-2)

@@ -100,6 +100,14 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       "moe_sparse_down(Tensor! out, Tensor x, Tensor w2t, "
       "Tensor? w2_group_scale, Tensor? w2_out_scale, "
       "Tensor expert_ids, Tensor? topk_weights, Tensor! partials) -> ()");
+  // Zero-copy pull + sparse down-projection for UVA-offloaded ReLU^2 w2t
+  // (BF16/FP16, FP8, or NVFP4 with GPU-resident scales).
+  m.def(
+      "moe_offload_down(Tensor! out, Tensor x, Tensor host_w2t, "
+      "Tensor? w2_group_scale, Tensor? w2_out_scale, "
+      "Tensor expert_ids, Tensor? topk_weights, Tensor! gpu_cache, "
+      "Tensor! gpu_miss_buf, Tensor! row_slot, Tensor! slot_row, "
+      "Tensor! cache_state, Tensor! workspace, int direct_slices) -> ()");
   #ifdef VLLM_ENABLE_LUT_B_MOE
   // Rubin LUT-B weight x MXFP8 activation grouped GEMM.
   m.def(
@@ -190,6 +198,7 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
 #ifndef USE_ROCM
   m.impl("moe_wna16_gemm", TORCH_BOX(&moe_wna16_gemm));
   m.impl("moe_sparse_down", TORCH_BOX(&moe_sparse_down));
+  m.impl("moe_offload_down", TORCH_BOX(&moe_offload_down));
   #ifdef VLLM_ENABLE_LUT_B_MOE
   m.impl("lut_b_moe_gemm", TORCH_BOX(&lut_b_moe_gemm));
   #endif
