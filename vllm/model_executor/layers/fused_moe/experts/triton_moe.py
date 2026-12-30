@@ -347,7 +347,9 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         assert hidden_states.is_contiguous(), "Hidden_states must be contiguous"
         assert hidden_states.dim() == 2
         assert w1.stride(-1) == 1, "Stride of last dimension must be 1"
-        assert w2.stride(-1) == 1, "Stride of last dimension must be 1"
+        assert w2.stride(-1) == 1 or w2.stride(1) == 1, (
+            "w2 must be contiguous in its last dimension or channel-major"
+        )
         assert hidden_states.dtype in [
             torch.float32,
             torch.float16,
@@ -723,12 +725,48 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 quantization_emulation=self.quantization_emulation,
             )
 
+        mul_routed_weight = not defer and self._apply_router_weight_in_gemm2(
+            apply_router_weight_on_input
+        )
+        # ReLU^2 experts with w2 stored channel-major (stores_w2_channel_major): in
+        # batches of at most 16 routes per expert (or 8 when H % 128 != 0 / pre-SM80),
+        # read only the w2 columns of nonzero channels.
+        max_routes_per_expert = (
+            16
+            if K % 128 == 0
+            and global_num_experts <= 1024
+            and current_platform.has_device_capability(80)
+            else 8
+        )
+        use_sparse_down = (
+            current_platform.is_cuda()
+            and w2.stride(1) == 1
+            and w2.transpose(1, 2).is_contiguous()
+            and self.quant_config.quant_dtype is None
+            and expert_map is None
+            and self.w2_bias is None
+            and lora_context is None
+            and not use_sorted_a
+            and num_tokens * top_k_num <= max_routes_per_expert * global_num_experts
+            and topk_ids.dtype == torch.int32
+            and (not mul_routed_weight or topk_weights.dtype == torch.float32)
+        )
+
         # LoRA w2: applied to intermediate_cache3 before moe_sum, using the
         # unquantized intermediate_cache2 as the lora_a input.  Reuses the
         # sorted_token_ids_lora computed above. Same dual-stream pattern as
         # the w13 pair: base GEMM on default stream, LoRA delta on aux,
         # join via .add_() into intermediate_cache3.
         def _base_w2_fn():
+            if use_sparse_down:
+                ops.moe_sparse_down(
+                    intermediate_cache3.view(-1, K),
+                    qintermediate_cache2,
+                    w2.transpose(1, 2),
+                    topk_ids.view(-1),
+                    topk_weights.view(-1) if mul_routed_weight else None,
+                )
+                return
             if use_sorted_a:
                 assert tma_down_config is not None
                 down_config = {
@@ -747,8 +785,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 sorted_token_ids,
                 expert_ids,
                 num_tokens_post_padded,
-                not defer
-                and self._apply_router_weight_in_gemm2(apply_router_weight_on_input),
+                mul_routed_weight,
                 1,
                 down_config,
                 compute_type=compute_type,
