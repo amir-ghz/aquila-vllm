@@ -12,6 +12,7 @@ from vllm.scalar_type import ScalarType
 from vllm.utils.flashinfer import (
     flashinfer_quant_nvfp4_8x4_sf_layout,
 )
+from vllm.utils.math_utils import cdiv
 
 current_platform.import_kernels()
 
@@ -2173,6 +2174,76 @@ def moe_sum(
     expert_map: torch.Tensor | None = None,
 ):
     torch.ops._moe_C.moe_sum(input, output, topk_ids, expert_map)
+
+
+def _moe_sparse_down_tc_workspace_bytes(
+    num_routes: int, num_experts: int, inter: int
+) -> int:
+    def align256(n: int) -> int:
+        return (n + 255) & ~255
+
+    mt = min(num_routes, num_routes // 16 + num_experts)
+    i_pad = (inter + 15) & ~15
+    return (
+        align256(num_routes * 4)
+        + 4 * align256(mt * 4)
+        + align256(8)
+        + align256(mt * i_pad * 2)
+        + align256(mt * i_pad * 16 * 2)
+    )
+
+
+def moe_sparse_down(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    w2t: torch.Tensor,
+    expert_ids: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+) -> None:
+    """MoE down-projection that skips the w2 columns of zero activations.
+
+    out[r] = topk_weights[r] * x[r] @ w2t[expert_ids[r]] for every route r (token *
+    topk + j), reading only the rows of w2t whose channel is nonzero in x[r].
+    Uses single-route streaming for <= 3 routes per expert and Pull-after-Push
+    expert-grouped Tensor Core SpMM (SM80+) above that so routes sharing an expert
+    read each active w2 row once per tile.
+
+    Args:
+        out: `[R, H]` output; zeros for routes with expert id outside `[0, E)`.
+        x: `[R, I]` activations, bf16 or fp16, contiguous.
+        w2t: `[E, I, H]` w2 stored channel-major, in x's dtype.
+        expert_ids: `[R]` int32 expert of each route (the flattened topk_ids).
+        topk_weights: `[R]` fp32 router weights applied to the output, or None.
+
+    """
+    num_routes, inter = x.shape
+    num_experts = w2t.size(0)
+    hidden = out.size(1)
+    use_tc = (
+        num_routes > 3 * num_experts
+        and num_experts <= 1024
+        and hidden % 128 == 0
+        and current_platform.has_device_capability(80)
+    )
+    if use_tc:
+        ws_bytes = _moe_sparse_down_tc_workspace_bytes(num_routes, num_experts, inter)
+        workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=x.device)
+    else:
+        # Channel slices per route: enough to fill the GPU in small batches.
+        blocks = max(1, num_routes * cdiv(hidden, 1024))
+        ctas = 8 * current_platform.num_compute_units(x.device.index)
+        slices = min(16, max(4, cdiv(ctas, blocks)))
+        workspace = torch.empty(
+            (slices, num_routes, hidden), dtype=torch.float32, device=x.device
+        )
+    torch.ops._moe_C.moe_sparse_down(
+        out,
+        x,
+        w2t,
+        expert_ids,
+        topk_weights,
+        workspace,
+    )
 
 
 def moe_align_block_size(

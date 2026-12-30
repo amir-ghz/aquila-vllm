@@ -114,3 +114,11 @@ void lut_b_moe_gemm(torch::stable::Tensor const& a,
                     torch::stable::Tensor const& num_tokens_post_padded,
                     int64_t top_k);
 #endif
+
+#ifdef USE_CUDA
+void moe_sparse_down(torch::stable::Tensor& out, const torch::stable::Tensor& x,
+                     const torch::stable::Tensor& w2t,
+                     const torch::stable::Tensor& expert_ids,
+                     const std::optional<torch::stable::Tensor>& topk_weights,
+                     torch::stable::Tensor& partials);
+#endif

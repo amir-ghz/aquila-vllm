@@ -9,6 +9,7 @@ import torch
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.config import get_current_vllm_config_or_none
 from vllm.config.kernel import MoEBackend
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -20,6 +21,7 @@ from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
 )
+from vllm.model_executor.layers.fused_moe.utils import resolve_moe_use_td
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     align_moe_weights_for_fi,
     convert_moe_weights_to_flashinfer_trtllm_block_layout,
@@ -440,6 +442,30 @@ def _zero_intermediate_padding(
     w2_weight[:, :, unpadded:].zero_()
 
 
+def stores_w2_channel_major(moe_config: FusedMoEConfig, w2: torch.Tensor) -> bool:
+    """Whether TritonExperts gets w2 stored channel-major, with the same shape.
+
+    In small batches it then reads only the columns of nonzero ReLU^2 channels
+    (`ops.moe_sparse_down`, which sets the size limits). The Triton kernel reads
+    this layout as fast as the contiguous one."""
+    vllm_config = get_current_vllm_config_or_none()
+    transfer = vllm_config.weight_transfer_config if vllm_config else None
+    return (
+        current_platform.is_cuda()
+        and moe_config.activation == MoEActivation.RELU2_NO_MUL
+        and w2.dtype in (torch.bfloat16, torch.float16)
+        and w2.size(1) % 8 == 0
+        and w2.size(2) % 8 == 0
+        and w2.size(2) <= 32768
+        and not moe_config.moe_parallel_config.enable_eplb
+        and not envs.VLLM_BATCH_INVARIANT
+        # tensor descriptors need a contiguous last dimension
+        and not resolve_moe_use_td()
+        # sparse load plans write into the checkpoint layout
+        and not (transfer and transfer.backend == "sparse_nccl")
+    )
+
+
 def convert_to_unquantized_kernel_format(
     unquantized_backend: UnquantizedMoeBackend,
     moe_config: FusedMoEConfig,
@@ -544,6 +570,11 @@ def convert_to_unquantized_kernel_format(
     ):
         # Skip .contiguous(): it would undo the ROCm MoE weight padding.
         return w13_weight, w2_weight
+    if unquantized_backend == UnquantizedMoeBackend.TRITON and stores_w2_channel_major(
+        moe_config, w2_weight
+    ):
+        w2_weight = w2_weight.transpose(1, 2).contiguous().transpose(1, 2)
+        return w13_weight.contiguous(), w2_weight
     return w13_weight.contiguous(), w2_weight.contiguous()
 
 

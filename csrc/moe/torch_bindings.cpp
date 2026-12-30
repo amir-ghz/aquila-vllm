@@ -92,6 +92,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       "Tensor expert_ids, Tensor num_tokens_post_pad, "
       "int top_k, int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, "
       "int bit) -> Tensor");
+  #ifdef USE_CUDA
+  // Down-projection that reads only the w2 columns of a route's nonzero
+  // channels (ReLU^2 experts); w2t is w2 stored channel-major.
+  m.def(
+      "moe_sparse_down(Tensor! out, Tensor x, Tensor w2t, Tensor expert_ids, "
+      "Tensor? topk_weights, Tensor! partials) -> ()");
+  #endif
   #ifdef VLLM_ENABLE_LUT_B_MOE
   // Rubin LUT-B weight x MXFP8 activation grouped GEMM.
   m.def(
@@ -181,6 +188,9 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
   m.impl("moe_lora_align_block_size", TORCH_BOX(&moe_lora_align_block_size));
 #ifndef USE_ROCM
   m.impl("moe_wna16_gemm", TORCH_BOX(&moe_wna16_gemm));
+  #ifdef USE_CUDA
+  m.impl("moe_sparse_down", TORCH_BOX(&moe_sparse_down));
+  #endif
   #ifdef VLLM_ENABLE_LUT_B_MOE
   m.impl("lut_b_moe_gemm", TORCH_BOX(&lut_b_moe_gemm));
   #endif

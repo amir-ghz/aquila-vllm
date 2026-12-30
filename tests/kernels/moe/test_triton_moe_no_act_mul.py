@@ -21,6 +21,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FUSED_MOE_UNQUANTIZED_CONFIG,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+    UnquantizedMoeBackend,
+    convert_to_unquantized_kernel_format,
+)
 from vllm.platforms import current_platform
 
 DEVICE = current_platform.device_type
@@ -268,3 +272,125 @@ def test_adjust_n_for_activation():
     assert experts.adjust_N_for_activation(N, MoEActivation.SILU_NO_MUL) == N
     assert experts.adjust_N_for_activation(N, MoEActivation.GELU_NO_MUL) == N
     assert experts.adjust_N_for_activation(N, MoEActivation.RELU2_NO_MUL) == N
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="moe_sparse_down is CUDA")
+@pytest.mark.parametrize(
+    "m", [1, 8, 32, 64, 72]
+)  # 1,8: direct; 32,64: TC (8,16 r/E); 72: Triton
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_relu2_sparse_down_matches_triton(m: int, dtype: torch.dtype):
+    """With w2 stored channel-major, TritonExperts reads only the w2 columns of
+    nonzero ReLU^2 channels for up to 16 routes per expert (direct streaming <=3,
+    Pull-after-Push Tensor Core <=16). Integer weights keep every sum exact, so
+    the result must equal the dense Triton kernel's."""
+    n, k, topk, e = 256, 1152, 2, NUM_EXPERTS
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    hidden = torch.randint(-1, 2, (m, k), generator=g, device=DEVICE).to(dtype)
+    w1 = torch.randint(-1, 2, (e, n, k), generator=g, device=DEVICE).to(dtype)
+    w2 = torch.randint(-1, 2, (e, k, n), generator=g, device=DEVICE).to(dtype)
+    topk_ids = torch.randint(0, e, (m, topk), generator=g, device=DEVICE).int()
+    topk_weights = torch.full((m, topk), 0.5, device=DEVICE)
+    experts = TritonExperts(
+        moe_config=make_dummy_moe_config(),
+        quant_config=FUSED_MOE_UNQUANTIZED_CONFIG,
+    )
+
+    def run(w2_layout: torch.Tensor) -> torch.Tensor:
+        ws1, ws2, _ = experts.workspace_shapes(
+            m, n, k, topk, e, e, None, MoEActivation.RELU2_NO_MUL
+        )
+        out = torch.zeros(m, k, dtype=dtype, device=DEVICE)
+        experts.apply(
+            output=out,
+            hidden_states=hidden,
+            w1=w1,
+            w2=w2_layout,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.RELU2_NO_MUL,
+            global_num_experts=e,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(ws1, dtype=dtype, device=DEVICE).flatten(),
+            workspace2=torch.empty(ws2, dtype=dtype, device=DEVICE).flatten(),
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+        return out
+
+    _, channel_major = convert_to_unquantized_kernel_format(
+        UnquantizedMoeBackend.TRITON,
+        make_dummy_moe_config(activation=MoEActivation.RELU2_NO_MUL),
+        w1,
+        w2,
+    )
+    assert channel_major.stride(1) == 1
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        sparse = run(channel_major)
+        torch.accelerator.synchronize()
+    ev_names = [ev.name for ev in prof.events()]
+    ran_sparse = any("moe_sparse_down" in name for name in ev_names)
+    assert ran_sparse == (m * topk <= 16 * e)
+    if 3 * e < m * topk <= 16 * e:
+        assert any("tc_spmm" in name for name in ev_names)
+    torch.testing.assert_close(sparse, run(w2), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="moe_sparse_down is CUDA")
+@pytest.mark.parametrize("use_tc", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_moe_sparse_down_edge_cases(use_tc: bool, dtype: torch.dtype):
+    """Verify OOB expert IDs (-1, E, E+50), all-zero / -0.0 inputs, k=0-only
+    padding sentinel, topk_weights=None, R=0, and S=0 rejection (no SIGFPE)."""
+    from vllm import _custom_ops as ops
+
+    e, inter, h = 4, 128, 256
+    r = 24 if use_tc else 8  # 24 > 3*4 triggers TC; 8 <= 3*4 triggers direct
+    w2t = torch.randint(-2, 3, (e, inter, h), device=DEVICE).to(dtype)
+
+    # 1. Mixed valid + negative + >=E expert IDs; sentinel garbage in out.
+    x = torch.zeros((r, inter), dtype=dtype, device=DEVICE)
+    x[:, 0] = 2.0  # tests k=0 padding sentinel in TC gather_A
+    x[1::2, -1] = -3.0
+    ids = torch.tensor(
+        [(-1 if i % 4 == 0 else (e + i if i % 4 == 1 else i % e)) for i in range(r)],
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    out = torch.full((r, h), 99.0, dtype=dtype, device=DEVICE)
+    ops.moe_sparse_down(out, x, w2t, ids, None)
+    ref = torch.zeros((r, h), dtype=torch.float32, device=DEVICE)
+    for i in range(r):
+        ei = int(ids[i].item())
+        if 0 <= ei < e:
+            ref[i] = x[i].float() @ w2t[ei].float()
+    torch.testing.assert_close(out, ref.to(dtype), rtol=0, atol=0)
+
+    # 2. All-zero and -0.0 activations produce exact zeros.
+    out_z = torch.full((r, h), 7.0, dtype=dtype, device=DEVICE)
+    ops.moe_sparse_down(out_z, torch.full_like(x, -0.0), w2t, ids, None)
+    torch.testing.assert_close(out_z, torch.zeros_like(out_z), rtol=0, atol=0)
+
+    # 3. R = 0 no-op and S = 0 raises RuntimeError instead of SIGFPE.
+    ops.moe_sparse_down(
+        torch.empty((0, h), dtype=dtype, device=DEVICE),
+        torch.empty((0, inter), dtype=dtype, device=DEVICE),
+        w2t,
+        torch.empty((0,), dtype=torch.int32, device=DEVICE),
+        None,
+    )
+    with pytest.raises(RuntimeError):
+        torch.ops._moe_C.moe_sparse_down(
+            out,
+            x,
+            w2t,
+            ids,
+            None,
+            torch.empty((0, r, h), dtype=torch.float32, device=DEVICE),
+        )
