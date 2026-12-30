@@ -504,6 +504,14 @@ class KernelConfig:
     sliced copy of the routed experts on every rank, taken from the KV cache:
     their size divided by the TP size, about 67 GiB a GPU for Ergo at TP8."""
 
+    moe_sparse_down_copy: bool = False
+    """Quantized ReLU^2 MoE experts on the Marlin path (FP8, NVFP4): keep a
+    second, channel-major copy of w2 so that batches of at most 16 (FP8) or 4
+    (NVFP4) routes per expert on SM80+ (8 or 2 otherwise) read only the w2 rows
+    of nonzero channels (`ops.moe_sparse_down`).
+    The copy is the size of w2 and is taken from the KV cache: about 14 GiB for
+    Nemotron-3-Nano-30B FP8, 8 GiB for NVFP4."""
+
     amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
     `AmdKernelsConfig`."""

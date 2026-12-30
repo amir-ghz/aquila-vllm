@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm._custom_ops as ops
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
@@ -30,6 +31,11 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import route_major_moe_output
+from vllm.model_executor.layers.fused_moe.sparse_down import (
+    keep_fp8_copy,
+    sparse_down_copy,
+    wants_sparse_down_copy,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
     TopKWeightAndReduceNoOP,
@@ -94,6 +100,8 @@ def _fused_marlin_moe(
     output: torch.Tensor | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
     mul_topk_weights_in_gemm2: bool = True,
+    w2_sparse_down: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]
+    | None = None,
 ) -> torch.Tensor:
     assert hidden_states.ndim == 2
     M, K = hidden_states.size()
@@ -175,6 +183,21 @@ def _fused_marlin_moe(
     if output is None:
         output = intermediate_cache3
 
+    mul_gemm2 = mul_topk_weights_in_gemm2 and not apply_router_weight_on_input
+    if w2_sparse_down is not None:
+        assert topk_ids is not None
+        w2t, group_scale, out_scale = w2_sparse_down
+        ops.moe_sparse_down(
+            output.view(-1, K),
+            intermediate_cache2,
+            w2t,
+            topk_ids.view(-1),
+            topk_weights.view(-1) if mul_gemm2 else None,
+            group_scale,
+            out_scale,
+        )
+        return output
+
     output = ops.moe_wna16_marlin_gemm(
         intermediate_cache2,
         output,
@@ -190,7 +213,7 @@ def _fused_marlin_moe(
         topk_weights,
         moe_block_size=block_size_m,
         top_k=1,
-        mul_topk_weights=mul_topk_weights_in_gemm2 and not apply_router_weight_on_input,
+        mul_topk_weights=mul_gemm2,
         b_q_type=quant_type,
         size_m=M * num_topk,
         size_n=K,
@@ -230,6 +253,8 @@ def fused_marlin_moe(
     output: torch.Tensor | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
     mul_topk_weights_in_gemm2: bool = True,
+    w2_sparse_down: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]
+    | None = None,
 ) -> torch.Tensor:
     """This function computes a Mixture of Experts (MoE) layer using two sets of
     weights, w1 and w2, and top-k gating mechanism.
@@ -271,6 +296,8 @@ def fused_marlin_moe(
         activation_config (ApplyMoEActivationConfig|None): Extra
             configuration forwarded to the activation.
         mul_topk_weights_in_gemm2 (bool): Apply top-k weights in GEMM2.
+        w2_sparse_down (tuple|None): Optional `(w2t, group_scale, out_scale)`
+            channel-major copy of `w2` for `ops.moe_sparse_down`.
 
     Returns:
         torch.Tensor: The output tensor after applying the MoE layer.
@@ -327,6 +354,23 @@ def fused_marlin_moe(
     )
 
     assert activation is not None
+    if w2_sparse_down is not None:
+        can_tc = (
+            K % 128 == 0
+            and global_num_experts <= 1024
+            and current_platform.has_device_capability(80)
+        )
+        max_rpe = (
+            (16 if num_bits == 8 else 3) if can_tc else (8 if num_bits == 8 else 3)
+        )
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            or expert_map is not None
+            or bias2 is not None
+            or topk_ids.dtype != torch.int32
+            or M * topk > max_rpe * global_num_experts
+        ):
+            w2_sparse_down = None
     moe_output = _fused_marlin_moe(
         hidden_states=hidden_states,
         w1=w1,
@@ -357,6 +401,7 @@ def fused_marlin_moe(
         intermediate_cache2=intermediate_cache2,
         output=None,
         mul_topk_weights_in_gemm2=mul_topk_weights_in_gemm2,
+        w2_sparse_down=w2_sparse_down,
     ).view(-1, topk, K)
 
     if output is None:
@@ -691,6 +736,9 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
 class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
     """Marlin-based fused MoE expert implementation."""
 
+    # Channel-major w2 copy kept with `KernelConfig.moe_sparse_down_copy`.
+    w2_sparse_down: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor] | None = None
+
     @staticmethod
     def prepare_fp8_weights(
         layer: "RoutedExperts",
@@ -710,7 +758,18 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             return prepare_mxfp8_moe_layer_for_marlin(
                 layer, w13, w2, w13_scale, w2_scale
             )
-        return prepare_fp8_moe_layer_for_marlin(layer, w13, w2, w13_scale, w2_scale)
+        packed = prepare_fp8_moe_layer_for_marlin(layer, w13, w2, w13_scale, w2_scale)
+        if wants_sparse_down_copy(layer):
+            padded_i = marlin_moe_intermediate_size(packed[0], packed[1])
+            keep_fp8_copy(layer, w2, w2_scale, padded_i)
+        return packed
+
+    def keep_constants(self, layer: torch.nn.Module, prefix: str = "_experts_") -> None:
+        super().keep_constants(layer, prefix=prefix)
+        self.w2_sparse_down = sparse_down_copy(layer)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self.w2_sparse_down = sparse_down_copy(layer)
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
@@ -821,6 +880,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 intermediate_cache13=workspace2,
                 intermediate_cache2=workspace13,
                 mul_topk_weights_in_gemm2=not hooked,
+                w2_sparse_down=self.w2_sparse_down,
             )
             return
 

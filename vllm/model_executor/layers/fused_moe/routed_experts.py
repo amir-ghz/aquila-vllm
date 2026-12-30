@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsSink,
 )
+from vllm.model_executor.layers.fused_moe.sparse_down import sparse_down_copy
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
@@ -30,7 +31,11 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     resolve_quant_method,
 )
-from vllm.model_executor.utils import copy_weight_, kernel_parameters
+from vllm.model_executor.utils import (
+    copy_weight_,
+    is_weights_pre_processed,
+    kernel_parameters,
+)
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
@@ -312,6 +317,15 @@ class RoutedExperts(PluggableLayer):
         if moe_kernel is not None and moe_kernel.fused_experts.consumes_expert_mask:
             return self.expert_mask
         return self._expert_map
+
+    def process_weights_after_loading(self) -> None:
+        """Called after every load and reload; the quant method has already
+        converted checkpoint weights."""
+        if is_weights_pre_processed() and sparse_down_copy(self) is not None:
+            raise NotImplementedError(
+                "KernelConfig.moe_sparse_down_copy cannot refresh its copy of w2 "
+                "from kernel-format weights; reload checkpoint-format weights"
+            )
 
     def update_expert_map_info(self):
         # Update local attributes from ExpertMapManager

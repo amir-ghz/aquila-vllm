@@ -117,6 +117,8 @@ void lut_b_moe_gemm(torch::stable::Tensor const& a,
 
 void moe_sparse_down(torch::stable::Tensor& out, const torch::stable::Tensor& x,
                      const torch::stable::Tensor& w2t,
+                     const std::optional<torch::stable::Tensor>& w2_group_scale,
+                     const std::optional<torch::stable::Tensor>& w2_out_scale,
                      const torch::stable::Tensor& expert_ids,
                      const std::optional<torch::stable::Tensor>& topk_weights,
                      torch::stable::Tensor& partials);

@@ -2176,20 +2176,23 @@ def moe_sum(
 
 
 def _moe_sparse_down_tc_workspace_bytes(
-    num_routes: int, num_experts: int, inter: int
+    num_routes: int, num_experts: int, inter: int, bk_pad: int, need_gs_leader: bool
 ) -> int:
     def align256(n: int) -> int:
         return (n + 255) & ~255
 
     mt = min(num_routes, num_routes // 16 + num_experts)
-    i_pad = (inter + 15) & ~15
-    return (
+    i_pad = (inter + bk_pad - 1) & ~(bk_pad - 1)
+    total = (
         align256(num_routes * 4)
         + 4 * align256(mt * 4)
         + align256(8)
         + align256(mt * i_pad * 2)
         + align256(mt * i_pad * 16 * 2)
     )
+    if need_gs_leader:
+        total += align256(mt * i_pad)
+    return total
 
 
 def moe_sparse_down(
@@ -2198,34 +2201,45 @@ def moe_sparse_down(
     w2t: torch.Tensor,
     expert_ids: torch.Tensor,
     topk_weights: torch.Tensor | None,
+    w2_group_scale: torch.Tensor | None = None,
+    w2_out_scale: torch.Tensor | None = None,
 ) -> None:
     """MoE down-projection that skips the w2 columns of zero activations.
 
     out[r] = topk_weights[r] * x[r] @ w2t[expert_ids[r]] for every route r (token *
     topk + j), reading only the rows of w2t whose channel is nonzero in x[r].
-    Uses single-route streaming for <= 3 routes per expert and Pull-after-Push
-    expert-grouped Tensor Core SpMM (SM80+) above that so routes sharing an expert
-    read each active w2 row once per tile.
+    Uses single-route streaming for small batches and Pull-after-Push
+    expert-grouped Tensor Core SpMM (SM80+) above the crossover so routes sharing
+    an expert read each active w2 row once per tile.
 
     Args:
         out: [R, H] output; zeros for routes with expert id outside [0, E).
         x: [R, I] activations, bf16 or fp16, contiguous.
-        w2t: [E, I, H] w2 stored channel-major, in x's dtype.
+        w2t: [E, I, H] w2 stored channel-major, in x's dtype or float8_e4m3fn;
+            or NVFP4, [E, I, H / 2] uint8 with two values per byte along H.
         expert_ids: [R] int32 expert of each route (the flattened topk_ids).
         topk_weights: [R] fp32 router weights applied to the output, or None.
+        w2_group_scale: NVFP4 only, [E, I / 16, H] float8_e4m3fn scales.
+        w2_out_scale: [E, H] fp32 scale applied to the output, or None.
 
     """
     num_routes, inter = x.shape
     num_experts = w2t.size(0)
     hidden = out.size(1)
+    is_nvfp4 = w2_group_scale is not None
+    is_quant = w2t.dtype != x.dtype
+    tc_min_routes_per_expert = 5 if is_nvfp4 else 3
     use_tc = (
-        num_routes > 3 * num_experts
+        num_routes > tc_min_routes_per_expert * num_experts
         and num_experts <= 1024
         and hidden % 128 == 0
         and current_platform.has_device_capability(80)
     )
     if use_tc:
-        ws_bytes = _moe_sparse_down_tc_workspace_bytes(num_routes, num_experts, inter)
+        bk_pad = 32 if is_quant else 16
+        ws_bytes = _moe_sparse_down_tc_workspace_bytes(
+            num_routes, num_experts, inter, bk_pad, is_nvfp4
+        )
         workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=x.device)
     else:
         # Channel slices per route: enough to fill the GPU in small batches.
@@ -2239,6 +2253,8 @@ def moe_sparse_down(
         out,
         x,
         w2t,
+        w2_group_scale,
+        w2_out_scale,
         expert_ids,
         topk_weights,
         workspace,

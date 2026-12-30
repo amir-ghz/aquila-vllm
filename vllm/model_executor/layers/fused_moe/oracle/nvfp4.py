@@ -21,6 +21,10 @@ from vllm.model_executor.layers.fused_moe.oracle.base import (
     make_moe_kernel,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.model_executor.layers.fused_moe.sparse_down import (
+    keep_nvfp4_copy,
+    wants_sparse_down_copy,
+)
 from vllm.model_executor.layers.quantization.utils.b12x_moe import (
     prepare_nvfp4_moe_layer_for_b12x,
 )
@@ -30,6 +34,9 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     prepare_nvfp4_moe_layer_for_flashinfer_cutedsl,
 )
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
+from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+    marlin_moe_intermediate_size,
+)
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
     prepare_nvfp4_moe_layer_for_marlin,
 )
@@ -475,6 +482,7 @@ def convert_to_nvfp4_moe_kernel_format(
     elif nvfp4_backend == NvFp4MoeBackend.MARLIN:
         a13_scale = None
         a2_scale = None
+        loaded_w2 = (w2, w2_scale, w2_scale_2)
         (
             w13,
             w13_scale,
@@ -492,6 +500,9 @@ def convert_to_nvfp4_moe_kernel_format(
             w2_scale_2=w2_scale_2,
             is_act_and_mul=is_act_and_mul,
         )
+        if wants_sparse_down_copy(layer):
+            padded_i = marlin_moe_intermediate_size(w13, w2)
+            keep_nvfp4_copy(layer, *loaded_w2, padded_i)
     elif nvfp4_backend == NvFp4MoeBackend.EMULATION:
         # Move the E2M1 lookup table to the device now, because
         # `.to(device)` is not allowed during CUDA graph capture.

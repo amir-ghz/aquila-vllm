@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from tests.kernels.moe.utils import make_dummy_moe_config
+from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -20,12 +21,27 @@ from vllm.model_executor.layers.fused_moe.activation import (
 from vllm.model_executor.layers.fused_moe.config import (
     FUSED_MOE_UNQUANTIZED_CONFIG,
 )
+from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
+    MarlinExperts,
+    fused_marlin_moe,
+)
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+    NvFp4MoeBackend,
+    convert_to_nvfp4_moe_kernel_format,
+)
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
     convert_to_unquantized_kernel_format,
 )
+from vllm.model_executor.layers.fused_moe.sparse_down import (
+    keep_fp8_copy,
+    sparse_down_copy,
+    wants_sparse_down_copy,
+)
+from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
+from vllm.scalar_type import scalar_types
 
 DEVICE = current_platform.device_type
 
@@ -383,7 +399,181 @@ def test_moe_sparse_down_edge_cases(use_tc: bool, dtype: torch.dtype):
             out,
             x,
             w2t,
+            None,
+            None,
             ids,
             None,
             torch.empty((0, r, h), dtype=torch.float32, device=DEVICE),
         )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="moe_sparse_down is CUDA")
+@pytest.mark.parametrize("m", [2, 8, 16, 24, 32, 64, 72])
+@pytest.mark.parametrize("fmt", ["fp8_tensor", "fp8_channel", "nvfp4"])
+@torch.inference_mode()
+def test_relu2_sparse_down_matches_marlin(fmt: str, m: int):
+    """With `moe_sparse_down_copy`, MarlinExperts uses ops.moe_sparse_down up to
+    16 (FP8, with TC above 3 r/E) or 3 (NVFP4) routes/expert on SM80+, falling
+    back to Marlin above the ceiling."""
+    n, k, topk, e = 240 if fmt == "nvfp4" else 256, 1152, 2, NUM_EXPERTS
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+
+    def randint(low: int, high: int, *shape: int) -> torch.Tensor:
+        return torch.randint(low, high, shape, generator=g, device=DEVICE)
+
+    layer = torch.nn.Module()
+    layer.moe_config = make_dummy_moe_config(activation=MoEActivation.RELU2_NO_MUL)
+    layer.expert_map = None
+    layer.num_experts, layer.hidden_size = e, k
+    layer.intermediate_size_per_partition = n
+    layer.orig_dtype = layer.params_dtype = torch.bfloat16
+    global_scale1 = global_scale2 = None
+    kernel_config = KernelConfig(moe_sparse_down_copy=True)
+    with set_current_vllm_config(VllmConfig(kernel_config=kernel_config)):
+        if fmt == "nvfp4":
+            quant_type = scalar_types.float4_e2m1f
+            scale1 = (2.0 ** randint(-1, 2, e, n, k // 16)).to(torch.float8_e4m3fn)
+            scale2 = (2.0 ** randint(-1, 2, e, k, n // 16)).to(torch.float8_e4m3fn)
+            global_scale = torch.full((e,), 0.25, device=DEVICE)
+            w1, scale1, global_scale1, _, w2, scale2, global_scale2, _ = (
+                convert_to_nvfp4_moe_kernel_format(
+                    nvfp4_backend=NvFp4MoeBackend.MARLIN,
+                    layer=layer,
+                    w13=randint(0, 256, e, n, k // 2).to(torch.uint8),
+                    w13_scale=scale1,
+                    w13_scale_2=global_scale,
+                    a13_scale=None,
+                    w2=randint(0, 256, e, k, n // 2).to(torch.uint8),
+                    w2_scale=scale2,
+                    w2_scale_2=global_scale,
+                    a2_scale=None,
+                    is_act_and_mul=False,
+                )
+            )
+        else:
+            quant_type = scalar_types.float8_e4m3fn
+            per_expert = (1, 1) if fmt == "fp8_tensor" else (k, 1)
+            layer.w2_weight_scale = torch.nn.Parameter(
+                2.0 ** randint(-1, 2, e, *per_expert), requires_grad=False
+            )
+            w1, w2, scale1, scale2 = MarlinExperts.prepare_fp8_weights(
+                layer,
+                randint(-1, 2, e, n, k).to(torch.float8_e4m3fn),
+                (randint(-7, 8, e, k, n) / 4).to(torch.float8_e4m3fn),
+                torch.ones(e, device=DEVICE),
+                layer.w2_weight_scale,
+                None,
+                None,
+            )
+            replace_parameter(layer, "w2_weight_scale", scale2)
+            scale2 = layer.w2_weight_scale
+
+    hidden = (randint(-1, 2, m, k) * (randint(0, 8, m, k) == 0)).bfloat16()
+    topk_ids = randint(0, e, m, topk).int()
+    topk_ids[-1] = -1
+    topk_weights = torch.full((m, topk), 0.5, device=DEVICE)
+
+    def run(w2_sparse_down):
+        return fused_marlin_moe(
+            hidden,
+            w1,
+            w2,
+            None,
+            None,
+            scale1,
+            scale2,
+            topk_weights,
+            topk_ids,
+            quant_type_id=quant_type.id,
+            activation=MoEActivation.RELU2_NO_MUL,
+            global_scale1=global_scale1,
+            global_scale2=global_scale2,
+            w2_sparse_down=w2_sparse_down,
+        )[:-1]
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        sparse = run(sparse_down_copy(layer))
+        torch.accelerator.synchronize()
+    ev_names = [ev.name for ev in prof.events()]
+    max_rpe = 3 if fmt == "nvfp4" else 16
+    tc_rpe = 5 if fmt == "nvfp4" else 3
+    ran_sparse = any("moe_sparse_down" in name for name in ev_names)
+    assert ran_sparse == (m * topk <= max_rpe * e)
+    if tc_rpe * e < m * topk <= max_rpe * e:
+        assert any("tc_spmm" in name for name in ev_names)
+    torch.testing.assert_close(sparse, run(None), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="moe_sparse_down is CUDA")
+@pytest.mark.parametrize("use_tc", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_moe_sparse_down_quant_edge_cases(use_tc: bool, dtype: torch.dtype):
+    """Verify subnormal E4M3 weights (FTZ-proof), tiny BF16 activations (<2^-60),
+    OOB expert IDs in FP8/NVFP4, and sparse_down.py safety guards."""
+    from vllm import _custom_ops as ops
+
+    e, inter, h = 4, 128, 256
+    r = 24 if use_tc else 8
+
+    # 1. All E4M3 subnormals (0x01..0x07, 0x81..0x87) + normal weights.
+    sub_bytes = torch.tensor(
+        [1, 2, 3, 4, 5, 6, 7, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x38, 0x40],
+        dtype=torch.uint8,
+        device=DEVICE,
+    )
+    w2_u8 = sub_bytes.repeat((e * inter * h) // 16).view(e, inter, h)
+    w2_fp8 = w2_u8.view(torch.float8_e4m3fn)
+    oscale = torch.ones((e, h), dtype=torch.float32, device=DEVICE)
+    x = torch.zeros((r, inter), dtype=dtype, device=DEVICE)
+    x[:, :16] = 1.0
+    ids = torch.tensor(
+        [(-1 if i % 4 == 0 else (e + i if i % 4 == 1 else i % e)) for i in range(r)],
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    out = torch.full((r, h), 99.0, dtype=dtype, device=DEVICE)
+    ops.moe_sparse_down(out, x, w2_fp8, ids, None, None, oscale)
+    ref = torch.zeros((r, h), dtype=torch.float32, device=DEVICE)
+    for i in range(r):
+        ei = int(ids[i].item())
+        if 0 <= ei < e:
+            ref[i] = x[i].float() @ w2_fp8[ei].float()
+    torch.testing.assert_close(out, ref.to(dtype), rtol=1e-2, atol=1e-4)
+
+    # 2. Tiny BF16 activations (1e-25 < 2^-60) must not underflow to zero.
+    if dtype == torch.bfloat16:
+        x_tiny = torch.zeros((r, inter), dtype=dtype, device=DEVICE)
+        x_tiny[:, 0] = 1e-25
+        out_tiny = torch.empty((r, h), dtype=dtype, device=DEVICE)
+        ops.moe_sparse_down(out_tiny, x_tiny, w2_fp8, ids, None, None, oscale)
+        ref_tiny = torch.zeros((r, h), dtype=torch.float32, device=DEVICE)
+        for i in range(r):
+            ei = int(ids[i].item())
+            if 0 <= ei < e:
+                ref_tiny[i] = x_tiny[i].float() @ w2_fp8[ei].float()
+        torch.testing.assert_close(out_tiny, ref_tiny.to(dtype), rtol=1e-2, atol=0)
+
+    # 3. sparse_down.py guards: EPLB, padded_i > 32768, 3D block scales.
+    layer = torch.nn.Module()
+    layer.moe_config = make_dummy_moe_config(activation=MoEActivation.RELU2_NO_MUL)
+    layer.expert_map = None
+    with set_current_vllm_config(
+        VllmConfig(kernel_config=KernelConfig(moe_sparse_down_copy=True))
+    ):
+        layer.moe_config.moe_parallel_config.enable_eplb = True
+        assert not wants_sparse_down_copy(layer)
+        layer.moe_config.moe_parallel_config.enable_eplb = False
+        assert wants_sparse_down_copy(layer)
+        # 3D block scale with coincidental numel == E * H must be rejected.
+        w_small = torch.zeros((2, 16, 16), dtype=torch.float8_e4m3fn, device=DEVICE)
+        bad_block_scale = torch.ones((2, 8, 2), dtype=torch.float32, device=DEVICE)
+        keep_fp8_copy(layer, w_small, bad_block_scale, 16)
+        assert sparse_down_copy(layer) is None
+        # padded_i > 32768 must be rejected.
+        keep_fp8_copy(
+            layer, w_small, torch.ones((2,), dtype=torch.float32, device=DEVICE), 32784
+        )
+        assert sparse_down_copy(layer) is None

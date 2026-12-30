@@ -94,10 +94,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       "int top_k, int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, "
       "int bit) -> Tensor");
   // Down-projection that reads only the w2 columns of a route's nonzero
-  // channels (ReLU^2 experts); w2t is w2 stored channel-major.
+  // channels (ReLU^2 experts); w2t is w2 channel-major (activation dtype, FP8,
+  // or NVFP4).
   m.def(
-      "moe_sparse_down(Tensor! out, Tensor x, Tensor w2t, Tensor expert_ids, "
-      "Tensor? topk_weights, Tensor! partials) -> ()");
+      "moe_sparse_down(Tensor! out, Tensor x, Tensor w2t, "
+      "Tensor? w2_group_scale, Tensor? w2_out_scale, "
+      "Tensor expert_ids, Tensor? topk_weights, Tensor! partials) -> ()");
   #ifdef VLLM_ENABLE_LUT_B_MOE
   // Rubin LUT-B weight x MXFP8 activation grouped GEMM.
   m.def(
